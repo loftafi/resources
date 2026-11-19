@@ -1,13 +1,13 @@
 .{
     .name = .resources,
-    .version = "4.0.0",
+    .version = "4.0.1",
     .fingerprint = 0xef66ebae23b04127,
     .minimum_zig_version = "0.17.1",
 
     .dependencies = .{
         .praxis = .{
-            .url = "git+https://github.com/loftafi/praxis?ref=0.18.1#8128a3bc3dc3b381021aff213adba9c9aac7e550",
-            .hash = "praxis-0.18.1-FPf2NR4nCADfT4p9a1S0kiTLNJb6LAT4VX1m5wCTrixJ",
+            .url = "git+https://github.com/loftafi/praxis?ref=0.19.0#932ed6c7d9930db127b8d70c7cde4555ba6c897e",
+            .hash = "praxis-0.19.0-FPf2NYMsCAB1Z4laJey_Hfh5g5zXSmSeyflC4g4rmxjt",
         },
         .wav = .{
             .url = "git+https://github.com/loftafi/wav.git#e2aece6959dfb1d40b58e874d42f63e0eb4ccaa4",
