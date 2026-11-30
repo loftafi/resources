@@ -93,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
         var keyword: ?[]const u8 = null;
 
         var bucket = try Resources.init(init.arena.allocator(), init.io);
-        defer bucket.deinit(init.arena.allocator());
+        defer bucket.deinit();
 
         try load_resource_set(init.gpa, io, &bucket, &config);
 
@@ -151,7 +151,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         var bucket = try Resources.init(init.arena.allocator(), init.io);
-        defer bucket.deinit(init.arena.allocator());
+        defer bucket.deinit();
 
         try load_resource_set(init.gpa, io, &bucket, &config);
 

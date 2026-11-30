@@ -1,6 +1,6 @@
 .{
     .name = .resources,
-    .version = "4.1.0",
+    .version = "4.1.1",
     .fingerprint = 0xef66ebae23b04127,
     .minimum_zig_version = "0.17.1",
 
@@ -14,8 +14,8 @@
             .hash = "wav-0.1.0-HyV8ivC9BgC2FTx1Aq2WbPVBzwxsTDqHEKJAiK0dVs91",
         },
         .zeit = .{
-            .url = "git+https://github.com/rockorager/zeit#bab6f4d9c33632bd30c7ea92d0bbb4ccfbab6185",
-            .hash = "zeit-0.10.0-dev-5I6bk9K9AgDpuPWKuK5-TLORLy6rZHyeOr9wKDDSs5Ap",
+            .url = "git+https://github.com/rockorager/zeit?ref=main#da336369d4e05f9ea38d86c481f269bc2a435560",
+            .hash = "zeit-0.10.0-5I6bkxS-AgCYLeTbtGwmBxzrIC5w1x3dP75Ob3FlH-SC",
         },
         .zg = .{
             .url = "git+https://codeberg.org/LmanTW/zg.git#b80d105b3861eba91bc18e5fb672959d5202fa26",
