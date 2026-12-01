@@ -1,10 +1,12 @@
 # 📦 Resources
 
-This zig module supports collecting, searching, and bundling resources
-into a bundle for distribution. The most common use case for this is
-a game that wishes to pack all game reosurces into an individual bundle file.
-Attach metadata such as copyright information and an optional link to the source
-of the original file to make copyright and licence management easier.
+A zig module for collecting, searching, and bundling resources
+into a single file for distribution. The most common use case for this is
+a game that wishes to pack all game resources into an signle bundle file.
+
+Each resource has an associated txt file to contain important metadata
+such as copyright information and an optional link to the original source
+of the original file to make copyright and licence auditing easier.
 
 This project provides a command line tool for collecting resources, and a zig
 api for in game access to these resources.
