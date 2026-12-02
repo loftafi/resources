@@ -13,13 +13,7 @@ pub fn init(data: []const u8) WordFinder {
 /// Skip over any punctuation characters and return the next
 /// string value in the data. Returns null when no more words are
 /// available.
-pub fn next(self: *WordFinder) error{
-    Utf8EncodesSurrogateHalf,
-    Utf8CodepointTooLarge,
-    Utf8OverlongEncoding,
-    Utf8ExpectedContinuation,
-    Utf8InvalidStartByte,
-}!?[]const u8 {
+pub fn next(self: *WordFinder) UnicodeError!?[]const u8 {
     if (self.data.len == 0) return null;
 
     while (self.data.len > 0 and isNotWord(self.data[0])) {
@@ -54,6 +48,14 @@ inline fn isNotWord(c: u21) bool {
     return c < '0' or (c > '9' and c < 'A') or (c > 'Z' and c < 'a') or
         c == '·' or c == '•' or c == '–' or c == '—';
 }
+
+pub const UnicodeError = error {
+    Utf8EncodesSurrogateHalf,
+    Utf8CodepointTooLarge,
+    Utf8OverlongEncoding,
+    Utf8ExpectedContinuation,
+    Utf8InvalidStartByte,
+};
 
 const std = @import("std");
 const eql = std.mem.eql;

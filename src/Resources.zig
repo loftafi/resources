@@ -654,16 +654,17 @@ fn unique_random_u64(self: *Resources, io: std.Io) error{ReadMetadataFailed}!u64
 /// `resources.Normalize.nfc()` if input text is not already normalised.
 pub fn search(
     self: *Resources,
-    keywords: []const []const u8,
+    keywords: []const u8,
     category: SearchCategory,
     buffer: []*Resource,
-) (error{ OutOfMemory, NormalisationFailed } || Error)![]const *Resource {
+) (error{ OutOfMemory, NormalisationFailed } || WordFinder.UnicodeError || Error)![]const *Resource {
     var result_count: usize = 0;
 
     try self.rwlock.lockShared(self.io);
     defer self.rwlock.unlockShared(self.io);
 
-    for (keywords) |keyword| {
+    var words = WordFinder.init(keywords);
+    while (try words.next()) |keyword| {
         const r = try self.by_word.lookup(keyword);
         if (r == null) continue;
         for (r.?.exact_accented.items) |x| {
@@ -1219,7 +1220,7 @@ test "search resources" {
     _ = try resources.loadDirectory(gpa, io, &dir, "", null);
 
     var buffer: [10]*Resource = undefined;
-    var results = try resources.search(&.{"ἄγγελος"}, .any, &buffer);
+    var results = try resources.search("ἄγγελος", .any, &buffer);
     try expectEqual(0, results.len);
 
     // Test files have this exact string
@@ -1304,11 +1305,11 @@ test "ignore_not_visible" {
     var buffer: [10]*Resource = undefined;
 
     // The bean file must be ignored
-    var results = try resources.search(&.{"ὄσπρια"}, .any, &buffer);
+    var results = try resources.search("ὄσπρια", .any, &buffer);
     try expectEqual(0, results.len);
     // The bean file must not be in the set of δύο
 
-    results = try resources.search(&.{"δύο"}, .any, &buffer);
+    results = try resources.search("δύο", .any, &buffer);
     try expectEqual(1, results.len);
 }
 
@@ -1326,7 +1327,7 @@ test "font_lookup" {
 
     {
         // Basic search
-        var results = try resources.search(&.{"fakefont"}, .any, &buffer);
+        var results = try resources.search("fakefont", .any, &buffer);
         try expectEqual(1, results.len);
 
         // Basic lookup
@@ -1342,6 +1343,18 @@ test "font_lookup" {
         // Filtered lookup
         font = try resources.lookupRandom("fakefont", .ttf);
         try expect(font != null);
+    }
+
+    {
+        // Alternate name search
+        var results = try resources.lookup("fake-font", .any, .exact, &buffer);
+        try expectEqual(1, results.len);
+        try expectEqual(2, results[0].sentences.items.len);
+        try expectEqualStrings("fakefont", results[0].sentences.items[0]);
+        try expectEqualStrings("fake-font", results[0].sentences.items[1]);
+
+        results = try resources.search("fake-font", .any, &buffer);
+        try expectEqual(1, results.len);
     }
 }
 
@@ -1389,13 +1402,13 @@ test "file_with_full_stop" {
 
     var buffer: [10]*Resource = undefined;
 
-    var results = try resources.search(&.{"ἐστιν"}, .any, &buffer);
+    var results = try resources.search("ἐστιν", .any, &buffer);
     try expectEqual(1, results.len);
 
-    results = try resources.search(&.{"ἦν"}, .any, &buffer);
+    results = try resources.search("ἦν", .any, &buffer);
     try expectEqual(1, results.len);
 
-    results = try resources.search(&.{ "ἐστιν", "ἦν" }, .any, &buffer);
+    results = try resources.search("ἐστιν ἦν", .any, &buffer);
     try expectEqual(1, results.len);
 
     try expect(resources.by_sentence.index.get("ἐστιν. ἦν") != null);
@@ -1437,7 +1450,7 @@ test "bundle" {
         defer dir.close(io);
         _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
-        try expectEqual(407, resources.by_sentence.index.count());
+        try expectEqual(412, resources.by_sentence.index.count());
 
         var buffer: [10]*Resource = undefined;
 
@@ -1567,6 +1580,7 @@ const Normaliser = @import("praxis").Normaliser;
 const generate_ogg_audio = @import("export_audio.zig").generate_ogg_audio;
 pub const Size = @import("export_image.zig").Size;
 const StringBucket = @import("StringBucket.zig");
+const WordFinder = @import("WordFinder.zig");
 
 pub const Wav = @import("wav").Wav;
 const base62 = @import("root.zig").base62;
