@@ -1290,6 +1290,9 @@ test "search resources" {
 
     results = try resources.lookup("γυναῖκας· βλέψατε", .any, .partial, &buffer);
     try expectEqual(1, results.len);
+
+    results = try resources.lookup("fake-font", .any, .exact, &buffer);
+    try expectEqual(1, results.len);
 }
 
 test "ignore_not_visible" {
