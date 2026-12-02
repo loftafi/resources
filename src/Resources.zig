@@ -39,7 +39,7 @@ by_word: SearchIndex(*Resource, lessThan),
 arena: std.heap.ArenaAllocator,
 
 /// If `loadDirectory` was used, this is the path to the folder.
-folder: []const u8 = "",
+folder: ?std.Io.Dir = undefined,
 
 /// If `loadBundle` was used, this is the path to the bundle.
 bundle_files: std.ArrayList([]const u8) = .empty,
@@ -68,7 +68,7 @@ pub fn init(gpa: Allocator, io: std.Io) Allocator.Error!Resources {
         .by_uid = .empty,
         .by_word = .empty,
         .by_sentence = .empty,
-        .folder = "",
+        .folder = null,
         .bundle_files = .empty,
         .used_resources = null,
         .used_resources_rwlock = .init,
@@ -134,7 +134,7 @@ pub fn loadBundle(
         var r = try Resource.create(self.arena.allocator());
         errdefer r.destroy(self.arena.allocator());
         const resource_type = try rb.interface.takeInt(u8, e);
-        r.resource = @enumFromInt(resource_type);
+        r.resource = @fromBackingInt(@intCast(resource_type));
         r.uid = try rb.interface.takeInt(u64, e);
         r.size = try rb.interface.takeInt(u32, e);
         r.filename = bundle_filename;
@@ -290,12 +290,17 @@ pub fn saveBundle(
             continue;
         }
 
+        if (self.folder == null) {
+            err("saveBundle currently depends on `self.folder` pointing to a resource folder.", .{});
+            continue;
+        }
+
         if (resource.filename == null) {
             err("Resource object missing filename: {s}. Resource probably lives in a bundle.", .{uid});
             continue;
         }
 
-        const file = std.Io.Dir.cwd().openFile(io, resource.filename.?, .{ .mode = .read_only }) catch |e| {
+        const file = self.folder.?.openFile(io, resource.filename.?, .{ .mode = .read_only }) catch |e| {
             err("Repo file missing: {s}", .{uid});
             return e;
         };
@@ -455,7 +460,7 @@ pub fn saveBundle(
 
     // Add the table of contents
     for (header_items.items) |item| {
-        try append_u8(&header, @as(u8, @intFromEnum(item.type)), gpa);
+        try append_u8(&header, @as(u8, @backingInt(item.type)), gpa);
         try append_u64(&header, item.uid, gpa);
         try append_u32(&header, item.size, gpa);
         try append_u8(&header, @intCast(item.names.len), gpa);
@@ -481,7 +486,7 @@ pub fn saveBundle(
         var data: []const u8 = &.{};
         if (item.cached) {
             const cache_name = try std.fmt.bufPrint(&buff2, "{s}.{s}", .{ uid, item.type.extension() });
-            data = try load_folder_file_bytes(gpa, io, cache_dir, cache_name);
+            data = try cache_dir.readFileAlloc(io, cache_name, gpa, .unlimited);
         } else {
             data = try self.loadResource(gpa, io, item.resource);
         }
@@ -514,6 +519,7 @@ pub fn loadDirectory(
     self: *Resources,
     gpa: Allocator,
     io: std.Io,
+    dir: *const std.Io.Dir,
     folder: []const u8,
     filter: ?*const fn (name: []const u8, type: Type) bool,
 ) (Error || error{
@@ -524,7 +530,8 @@ pub fn loadDirectory(
     Utf8EncodesSurrogateHalf,
     Utf8CodepointTooLarge,
 } || std.Io.File.OpenError || std.Io.File.StatError || std.fmt.BufPrintError || Error)!bool {
-    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch |e| switch (e) {
+    const path = if (folder.len == 0) "." else folder;
+    var loc = dir.openDir(io, path, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => {
             err("Load directory '{s}' failed. Folder does not exist.", .{folder});
             return error.RepoDirectoryNotFound;
@@ -534,7 +541,7 @@ pub fn loadDirectory(
             return x;
         },
     };
-    defer dir.close(io);
+    errdefer loc.close(io);
 
     {
         try self.used_resources_rwlock.lock(self.io);
@@ -543,38 +550,36 @@ pub fn loadDirectory(
             self.used_resources = .empty;
     }
 
-    self.folder = try self.arena.allocator().dupeSentinel(u8, folder, 0);
+    self.folder = loc;
+    errdefer self.folder = null;
 
-    var filename: ArrayList(u8) = .empty;
-    defer filename.deinit(gpa);
-
-    var i = dir.iterate();
+    var i = loc.iterate();
     while (i.next(io) catch return error.ReadRepoFileFailed) |file| {
         if (file.kind != .file) continue;
 
-        const file_info = FilenameComponents.split(file.name);
+        const file_split = FilenameComponents.split(file.name);
 
         if (filter) |f| {
-            if (f(file_info.name, file_info.extension)) {
+            if (f(file_split.name, file_split.extension)) {
                 //err("skipping filtered file {s} ({s} {s})", .{
                 //    file.name,
-                //    file_info.name,
-                //    @tagName(file_info.extension),
+                //    file_split.name,
+                //    @tagName(file_split.extension),
                 //});
                 continue;
             }
         }
 
-        if (file_info.extension == .unknown) {
+        if (file_split.extension == .unknown) {
             if (!std.mem.endsWith(u8, file.name, ".txt") and !ignore_file(file.name))
                 err("skipping unhandled file {s} ({s} {s})", .{
                     file.name,
-                    file_info.name,
-                    @tagName(file_info.extension),
+                    file_split.name,
+                    @tagName(file_split.extension),
                 });
             continue;
         }
-        //err("handled file {s} ({s} {s})", .{ file.name, file_info.name, @tagName(file_info.extension) });
+        //err("handled file {s} ({s} {s})", .{ file.name, file_split.name, @tagName(file_split.extension) });
 
         // Check the filename is nfc encoded
         const file_nfc = try Normalize.nfc(gpa, file.name);
@@ -589,23 +594,20 @@ pub fn loadDirectory(
             });
         }
 
-        filename.clearRetainingCapacity();
-        try filename.appendSlice(gpa, folder);
-        if (filename.items[filename.items.len - 1] != '/') {
-            try filename.append(gpa, '/');
-        }
-        try filename.appendSlice(gpa, file.name);
-
         var resource = try Resource.create(self.arena.allocator());
-        try resource.load(
+        resource.load(
             gpa,
             self.arena.allocator(),
             io,
-            filename.items,
-            file_info.name,
-            file_info.extension,
+            loc,
+            file.name,
+            file_split.name,
+            file_split.extension,
             &self.string_bucket,
-        );
+        ) catch |x| {
+            err("Load resource info for {q} {q} failed.", .{ file.name, file_split.name });
+            return x;
+        };
         if (resource.uid == 0) {
             warn("Assigning random uid to file. {s}", .{file.name});
             resource.uid = try self.unique_random_u64(io);
@@ -616,7 +618,7 @@ pub fn loadDirectory(
             continue;
         }
 
-        try self.registerResource(resource, file_info.name);
+        try self.registerResource(resource, file_split.name);
     }
 
     return true;
@@ -627,11 +629,6 @@ pub fn loadDirectory(
 /// is low, but possible.
 fn unique_random_u64(self: *Resources, io: std.Io) error{ReadMetadataFailed}!u64 {
     var retry: usize = 0;
-    var dir = std.Io.Dir.cwd().openDir(io, self.folder, .{}) catch |e| {
-        warn("Resource loader failed opening {s}. Error: {any}", .{ self.folder, e });
-        return error.ReadMetadataFailed;
-    };
-    defer dir.close(io);
     var ubuffer: [40:0]u8 = undefined; // 40 for UID, more for file extension
     var buffer: [50:0]u8 = undefined; // 40 for UID, more for file extension
     while (true) {
@@ -641,11 +638,11 @@ fn unique_random_u64(self: *Resources, io: std.Io) error{ReadMetadataFailed}!u64
             warn("unique_random_u64 has unexpected exception: {any}", .{e});
             unreachable;
         };
+        const dir = self.folder orelse return error.ReadMetadataFailed;
         _ = dir.statFile(io, filename, .{ .follow_symlinks = false }) catch |e| {
             if (e == error.FileNotFound) {
                 return uid;
             }
-            return error.ReadMetadataFailed;
         };
         retry += 1;
         warn("uid generator generated non-unique uid. retry {d}.", .{retry});
@@ -874,7 +871,7 @@ pub fn loadResource(
     gpa: Allocator,
     io: std.Io,
     resource: *const Resource,
-) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError)![]const u8 {
+) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError)![]const u8 {
     {
         try self.used_resources_rwlock.lock(io);
         defer self.used_resources_rwlock.unlock(io);
@@ -898,9 +895,11 @@ pub fn loadResource(
 
     // If a file was loaded using `loadDirectory` the resources
     // has a filename to use to load the file data.
-    if (resource.filename) |filename| {
-        // Resource has a filename, read a file.
-        return try load_file_bytes(gpa, io, filename);
+    if (self.folder) |folder| {
+        if (resource.filename) |filename| {
+            // Resource has a filename, read a file.
+            return try folder.readFileAlloc(io, filename, gpa, .unlimited);
+        }
     }
 
     // This should never occur.
@@ -1141,16 +1140,20 @@ test "load_resource image" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").repo, .{});
+    defer dir.close(io);
+
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
 
-    const file = "./test/repo/GzeBWE.png";
+    const file = "GzeBWE.png";
     const info = Resources.FilenameComponents.split(file);
     var resource: Resource = .empty;
     try resource.load(
         gpa,
         gpa,
         io,
+        dir,
         file,
         info.name,
         info.extension,
@@ -1173,10 +1176,13 @@ test "load_resource audio" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").repo, .{});
+    defer dir.close(io);
+
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
 
-    const file = "./test/repo/jay~ἄρτος.wav";
+    const file = "jay~ἄρτος.wav";
     const info = Resources.FilenameComponents.split(file);
     try expectEqualStrings("jay~ἄρτος", info.name);
     try expectEqual(.wav, info.extension);
@@ -1186,6 +1192,7 @@ test "load_resource audio" {
         gpa,
         gpa,
         io,
+        dir,
         file,
         info.name,
         info.extension,
@@ -1207,7 +1214,9 @@ test "search resources" {
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").repo, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "", null);
 
     var buffer: [10]*Resource = undefined;
     var results = try resources.search(&.{"ἄγγελος"}, .any, &buffer);
@@ -1288,7 +1297,9 @@ test "ignore_not_visible" {
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
     var buffer: [10]*Resource = undefined;
 
@@ -1309,7 +1320,9 @@ test "font_lookup" {
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").repo, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "", null);
 
     {
         // Basic search
@@ -1338,7 +1351,9 @@ test "lookup_newest" {
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
     {
         // Filtered lookup
@@ -1368,7 +1383,9 @@ test "file_with_full_stop" {
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
     var buffer: [10]*Resource = undefined;
 
@@ -1416,7 +1433,9 @@ test "bundle" {
     {
         var resources: Resources = try .init(gpa, io);
         defer resources.deinit();
-        _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+        const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
+        defer dir.close(io);
+        _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
         try expectEqual(407, resources.by_sentence.index.count());
 
@@ -1531,7 +1550,6 @@ const random = @import("root.zig").random;
 const exportImage = @import("export_image.zig").exportImage;
 
 const Resource = @import("Resource.zig");
-const load_file_bytes = Resource.load_file_bytes;
 const load_file_byte_slice = Resource.load_file_byte_slice;
 const load_folder_file_bytes = Resource.load_folder_file_bytes;
 const writeFile = Resource.writeFile;
@@ -1547,7 +1565,7 @@ const SearchIndex = @import("praxis").SearchIndex;
 const Normaliser = @import("praxis").Normaliser;
 
 const generate_ogg_audio = @import("export_audio.zig").generate_ogg_audio;
-const Size = @import("export_image.zig").Size;
+pub const Size = @import("export_image.zig").Size;
 const StringBucket = @import("StringBucket.zig");
 
 pub const Wav = @import("wav").Wav;

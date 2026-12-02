@@ -8,7 +8,7 @@ pub fn exportImage(
     bounded: Size,
     mode: ScaleMode,
     image_type: Type,
-) (Allocator.Error || Resources.Error || error{ ExportsJpgOrPngOnly, ImageConversionError } || std.Io.File.OpenError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Writer.Error || std.Io.File.StatError || std.Io.Reader.LimitedAllocError)![]const u8 {
+) (Allocator.Error || Resources.Error || error{ ExportsJpgOrPngOnly, ImageConversionError } || File.OpenError || std.Io.Reader.Error || File.SeekError || std.Io.Writer.Error || File.StatError || std.Io.Reader.LimitedAllocError || Dir.ReadFileAllocError)![]const u8 {
     if (image_type != .png and image_type != .jpg)
         return error.ExportsJpgOrPngOnly;
 
@@ -406,13 +406,14 @@ test "test_fit" {
 test "export_image" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
-
-    var tmp = try std.Io.Dir.cwd().openDir(io, "/tmp/", .{});
-    defer tmp.close(io);
+    const dir = try Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
     {
         const resource = try resources.lookupRandom("μάχαιρα", .image);
@@ -430,7 +431,7 @@ test "export_image" {
         defer gpa.free(data);
 
         try expectEqual(22611, data.len);
-        try writeFile(io, tmp, "test.jpg", data);
+        try writeFile(io, tmp.dir, "test.jpg", data);
     }
 
     {
@@ -450,7 +451,7 @@ test "export_image" {
 
         try expectEqual(9774, data2.len);
 
-        try writeFile(io, tmp, "test.png", data2);
+        try writeFile(io, tmp.dir, "test.png", data2);
     }
 }
 
@@ -462,6 +463,8 @@ const info = std.log.info;
 const debug = std.log.debug;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
+const File = std.Io.File;
+const Dir = std.Io.Dir;
 
 const Resources = @import("Resources.zig");
 const Resource = @import("Resource.zig");

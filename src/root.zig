@@ -5,6 +5,10 @@
 //! file containing information about the resource such as copyright
 //! information, and an optional link to the original source.
 
+test {
+    @import("std").testing.refAllDecls(@This());
+}
+
 /// Loads and index one or more folders or resource bundles.
 pub const Resources = @import("Resources.zig");
 

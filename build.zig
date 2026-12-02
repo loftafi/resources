@@ -37,9 +37,13 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    const opts = b.addOptions();
+    opts.addOptionPathDirectory("test_folder", b.path("test/"));
+    opts.addOptionPathDirectory("repo", b.path("test/repo/"));
+
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test.zig"),
+            .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -47,15 +51,11 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "wav", .module = wav_module },
                 .{ .name = "zstbi", .module = zstbi_module },
                 .{ .name = "Normalize", .module = zg_normalise_module },
+                .{ .name = "test_folder", .module = opts.createModule() },
             },
         }),
         .filters = test_filters,
     });
-
-    //const test_folder = b.path("test/");
-    //const opts = b.addOptions();
-    //opts.addOptionPath("test_folder", test_folder);
-    //tests.root_module.addImport("test_folder", opts.createModule());
 
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");

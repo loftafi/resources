@@ -87,8 +87,9 @@ pub fn load(
     gpa: Allocator,
     arena: Allocator,
     io: std.Io,
+    folder: std.Io.Dir,
     filename: []const u8,
-    file_name: []const u8,
+    file_name_part: []const u8,
     file_type: Type,
     string_bucket: *StringBucket,
 ) (error{OutOfMemory} || Resources.Error || std.Io.File.StatError || std.Io.File.OpenError || std.fmt.BufPrintError)!void {
@@ -106,13 +107,13 @@ pub fn load(
 
     // Check if there is a metadata file to load.
     var buf: [max_filename_length]u8 = undefined;
-    const metadata_file = std.fmt.bufPrint(&buf, "{s}.txt", .{removeExtension(filename)}) catch return error.FilenameTooLong;
-    const data = load_file_bytes(gpa, io, metadata_file) catch |e| {
+    const metadata_file = std.fmt.bufPrint(&buf, "{s}.txt", .{file_name_part}) catch return error.FilenameTooLong;
+    const data = folder.readFileAlloc(io, metadata_file, gpa, .unlimited) catch |e| {
         if (e == error.FileNotFound) {
             // If no metadata file exists, default to visible
             self.visible = true;
             if (self.uid == 0 and file_type == .wav) {
-                self.uid = try hash_uid(io, file_name, filename);
+                self.uid = try hashUid(io, folder, file_name_part, filename);
             }
             return;
         } else {
@@ -125,7 +126,7 @@ pub fn load(
 
     if (data.len != data_nfc.slice.len) {
         warn("metadata file {s} is not nfc.", .{metadata_file});
-        writeFile(io, std.Io.Dir.cwd(), filename, data_nfc.slice) catch {
+        writeFile(io, folder, filename, data_nfc.slice) catch {
             warn("update metadata file {s} to nfc failed.", .{metadata_file});
         };
     }
@@ -135,16 +136,17 @@ pub fn load(
 
 /// Form a uid from the name of the file and the size of the file. Not
 /// perfect, but it is faster than continually hashing entire files
-fn hash_uid(
+fn hashUid(
     io: std.Io,
-    name: []const u8,
-    path_name: []const u8,
+    folder: std.Io.Dir,
+    file_name_part: []const u8,
+    filename: []const u8,
 ) (std.Io.File.StatError || std.Io.File.OpenError)!u64 {
     var buff: [40]u8 = undefined;
-    const stat = try std.Io.Dir.cwd().statFile(io, path_name, .{ .follow_symlinks = false });
+    const stat = try folder.statFile(io, filename, .{ .follow_symlinks = false });
     const size_info = try std.fmt.bufPrint(&buff, "{d}", .{stat.size});
     var sha256 = std.crypto.hash.sha2.Sha256.init(.{});
-    sha256.update(name);
+    sha256.update(file_name_part);
     sha256.update(size_info);
     const data = sha256.finalResult();
     return @bitCast(data[0..8].*);
@@ -200,7 +202,11 @@ fn readMetadata(
                 }
                 if (self.uid == 0) return error.InvalidResourceUID;
             },
-            else => return error.ReadMetadataFailed,
+            else => {
+                err("Unexpected field {c} in metadata." , .{field});
+                err("Unexpected field in data: {s}" , .{data});
+                return error.ReadMetadataFailed;
+            },
         }
     }
 }
@@ -355,39 +361,6 @@ pub fn cache_has_file(
     return stat.size;
 }
 
-// std.Io.Dir.cwd().readFileAlloc(io, filename, allocator, .unlimited)
-pub fn load_file_bytes(
-    allocator: Allocator,
-    io: std.Io,
-    filename: []const u8,
-) (Allocator.Error || std.Io.File.OpenError || std.Io.Reader.Error || std.Io.Reader.LimitedAllocError)![]u8 {
-    const file = std.Io.Dir.cwd().openFile(io, filename, .{ .mode = .read_only }) catch |e| {
-        if (!std.ascii.endsWithIgnoreCase(filename, ".txt"))
-            debug("load_file_bytes failed to read file: {s}  {any}", .{ filename, e });
-        return e;
-    };
-    defer file.close(io);
-    var tmp: [1024 * 5]u8 = undefined;
-    var reader = file.reader(io, &tmp);
-    return try reader.interface.allocRemaining(allocator, .unlimited);
-}
-
-// folder.readFileAlloc(io, filename, allocator, .unlimited)
-pub fn load_folder_file_bytes(
-    allocator: Allocator,
-    io: std.Io,
-    folder: std.Io.Dir,
-    filename: []const u8,
-) (Allocator.Error || std.Io.File.OpenError || std.Io.Reader.LimitedAllocError || std.Io.Reader.Error)![]u8 {
-    const file = folder.openFile(io, filename, .{ .mode = .read_only }) catch |e| {
-        return e;
-    };
-    defer file.close(io);
-    var tmp: [1024 * 5]u8 = undefined;
-    var reader = file.reader(io, &tmp);
-    return reader.interface.allocRemaining(allocator, .unlimited);
-}
-
 pub fn load_file_byte_slice(
     allocator: Allocator,
     io: std.Io,
@@ -435,12 +408,6 @@ test "read resource info space" {
     try expectEqualStrings("202309072345", element2.?.value);
 }
 
-test "test_load_file_bytes" {
-    const data = try load_file_bytes(std.testing.allocator, std.testing.io, "./test/test.txt");
-    defer std.testing.allocator.free(data);
-    try expectEqualStrings("simple\n", data);
-}
-
 test "test_write_file" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -451,7 +418,8 @@ test "test_write_file" {
     const filename = "test.dat";
 
     try writeFile(io, tmp.dir, filename, data);
-    const read = try load_folder_file_bytes(gpa, io, tmp.dir, filename);
+    const read = try tmp.dir.readFileAlloc(io, filename, gpa, .unlimited);
+
     defer std.testing.allocator.free(read);
     try expectEqualStrings(data, read);
 }

@@ -212,10 +212,14 @@ const block_size = 10 * 1024;
 test "audio_to_ogg" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     var resources: Resources = try .init(gpa, io);
     defer resources.deinit();
-    _ = try resources.loadDirectory(gpa, io, "./test/repo/", null);
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
+    defer dir.close(io);
+    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
 
     const resource = try resources.lookupRandom("ἄρτος", .wav);
     try expectEqual(true, resource.?.visible);
@@ -230,9 +234,7 @@ test "audio_to_ogg" {
     try expect(data.len < 25954 + 1000);
     try expect(data.len > 25954 - 1000);
 
-    var tmp = try std.Io.Dir.cwd().openDir(io, "/tmp/", .{});
-    defer tmp.close(io);
-    try writeFile(io, tmp, "test.ogg", data);
+    try writeFile(io, tmp.dir, "test.ogg", data);
 }
 
 const std = @import("std");
