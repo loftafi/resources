@@ -16,7 +16,7 @@ pub fn exportImage(
     defer zstbi.deinit();
 
     // Read the raw image data
-    const data = try resources.loadResource(allocator, io, resource);
+    const data = try resources.read(allocator, io, resource);
     defer allocator.free(data);
     var img = Image.loadFromMemory(data, 0) catch |f| {
         err("Image load failed. {any}", .{f});

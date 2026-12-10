@@ -14,8 +14,8 @@
 ///
 /// 1. During app runtime, Use `lookupRandom()` or `lookup()` to find
 ///    a `Resource` record, then
-/// 2. use `loadResource()` to read file contents.
-/// 3. `loadResource()` can be used to build an internal `used_resources`
+/// 2. use `read()` to read file contents.
+/// 3. `read()` can be used to build an internal `used_resources`
 ///    list to remember all required resorces.
 /// 4. use `saveBundle()` to export all `used_resources`
 ///    into a single bundle file.
@@ -44,7 +44,7 @@ folder: ?std.Io.Dir = undefined,
 /// If `loadBundle` was used, this is the path to the bundle.
 bundle_files: std.ArrayList([]const u8) = .empty,
 
-/// When not null, every `Resource` loaded with `loadResource` is
+/// When not null, every `Resource` loaded with `read` is
 /// placed into this list.
 used_resources: ?std.AutoHashMapUnmanaged(u64, *const Resource),
 
@@ -59,6 +59,21 @@ string_bucket: StringBucket,
 rwlock: std.Io.RwLock,
 
 io: std.Io,
+
+vtable: struct {
+    load: *const fn (
+        self: *Resources,
+        io: std.Io,
+        dir: std.Io.Dir,
+        path: []const u8,
+    ) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.Dir.OpenError || std.Io.Reader.Error)!void,
+    read: *const fn (
+        self: *Resources,
+        gpa: Allocator,
+        io: std.Io,
+        resource: *const Resource,
+    ) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError)![]const u8,
+},
 
 /// Create an empty file bundle including an internal arena allocator.
 /// Follow up with either `loadDirectory()` or `loadBundle()`.
@@ -75,6 +90,10 @@ pub fn init(gpa: Allocator, io: std.Io) Allocator.Error!Resources {
         .string_bucket = .init(gpa),
         .rwlock = .init,
         .io = io,
+        .vtable = .{
+            .load = &load,
+            .read = &readResource,
+        },
     };
 }
 
@@ -90,6 +109,17 @@ pub fn deinit(self: *Resources) void {
     self.* = undefined;
 }
 
+/// Given a `path` in a `dir`, try to load it as a file
+/// bundle or a resource directory.
+pub fn load(
+    self: *Resources,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.Dir.OpenError || std.Io.Reader.Error)!void {
+    return self.vtable.load(self, io, dir, path);
+}
+
 /// Load the table of contents of a resource bundle into memory.
 /// Returns `error.RepoBundleNotFound` if the `folder` does not exist.
 ///
@@ -98,7 +128,7 @@ pub fn loadBundle(
     self: *Resources,
     io: std.Io,
     bundle_file: []const u8,
-) (Allocator.Error || std.Io.File.OpenError || Error || std.Io.Reader.Error || std.Io.Reader.Error)!void {
+) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.Reader.Error)!void {
     random.seed(io);
 
     const bundle_filename: [:0]u8 = try self.arena.allocator().dupeSentinel(u8, bundle_file, 0);
@@ -488,7 +518,7 @@ pub fn saveBundle(
             const cache_name = try std.fmt.bufPrint(&buff2, "{s}.{s}", .{ uid, item.type.extension() });
             data = try cache_dir.readFileAlloc(io, cache_name, gpa, .unlimited);
         } else {
-            data = try self.loadResource(gpa, io, item.resource);
+            data = try self.read(gpa, io, item.resource);
         }
         defer gpa.free(data);
         if (data.len != item.size) {
@@ -867,7 +897,7 @@ pub fn lookupNewest(
 /// Return the binary data of a resource. Depending on where the file
 /// metadata was found the data is read from a directory or from a
 /// resource bundle.
-pub fn loadResource(
+pub fn read(
     self: *Resources,
     gpa: Allocator,
     io: std.Io,
@@ -880,6 +910,16 @@ pub fn loadResource(
             try manifest.put(self.arena.allocator(), resource.uid, resource);
         }
     }
+
+    return self.vtable.read(self, gpa, io, resource);
+}
+
+fn readResource(
+    self: *Resources,
+    gpa: Allocator,
+    io: std.Io,
+    resource: *const Resource,
+) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError)![]const u8 {
 
     // If the file was found in a resource bundle, a byte offset
     // into the bundle is available to use to load the file data.
@@ -1480,14 +1520,14 @@ test "bundle" {
         try expectEqual(1, results.len);
         try expectEqualStrings("myxml1", results[0].sentences.items[0]);
         try expectEqualStrings("my xml 1", results[0].sentences.items[1]);
-        data1 = try resources.loadResource(gpa, io, results[0]);
+        data1 = try resources.read(gpa, io, results[0]);
         try expectEqual(1, resources.used_resources.?.count());
 
         results = try resources.lookup("myxml2", .any, .partial, &buffer);
         try expectEqual(1, results.len);
         try expectEqualStrings("myxml2", results[0].sentences.items[0]);
         try expectEqualStrings("abcd", results[0].sentences.items[1]);
-        data2 = try resources.loadResource(gpa, io, results[0]);
+        data2 = try resources.read(gpa, io, results[0]);
         try expectEqual(2, resources.used_resources.?.count());
 
         try resources.saveBundle(
@@ -1526,9 +1566,9 @@ test "bundle" {
 
         try expectEqualStrings("myxml1", first.sentences.items[0]);
         try expectEqualStrings("myxml2", second.sentences.items[0]);
-        data1b = try resources.loadResource(gpa, io, first);
+        data1b = try resources.read(gpa, io, first);
         try expectEqual(1, resources.used_resources.?.count());
-        data2b = try resources.loadResource(gpa, io, second);
+        data2b = try resources.read(gpa, io, second);
         try expectEqual(2, resources.used_resources.?.count());
 
         results = try resources.lookup("1122.", .any, .partial, &buffer);

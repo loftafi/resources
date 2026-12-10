@@ -14,7 +14,7 @@ pub fn generate_ogg_audio(
     std.Io.File.OpenError || std.Io.Reader.Error || std.Io.File.SeekError ||
     std.Io.Writer.Error || std.Io.Reader.LimitedAllocError ||
     std.Io.Dir.StatFileError || std.process.RunError || error{InvalidSlice})![]const u8 {
-    var data = resources.loadResource(gpa, io, resource) catch |f| {
+    var data = resources.read(gpa, io, resource) catch |f| {
         err("Failed to read wav data for {d}. Error:{any}", .{ resource.uid, f });
         return f;
     };
