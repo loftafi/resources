@@ -41,9 +41,6 @@ arena: std.heap.ArenaAllocator,
 /// If `loadDirectory` was used, this is the path to the folder.
 folder: ?std.Io.Dir = undefined,
 
-/// If `loadBundle` was used, this is the path to the bundle.
-bundle_files: std.ArrayList([]const u8) = .empty,
-
 /// When not null, every `Resource` loaded with `read` is
 /// placed into this list.
 used_resources: ?std.AutoHashMapUnmanaged(u64, *const Resource),
@@ -60,19 +57,24 @@ rwlock: std.Io.RwLock,
 
 io: std.Io,
 
+open_bundles: std.ArrayList(std.Io.File),
+
 vtable: struct {
     load: *const fn (
         self: *Resources,
+        gpa: Allocator,
         io: std.Io,
         dir: std.Io.Dir,
         path: []const u8,
-    ) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.Dir.OpenError || std.Io.Reader.Error)!void,
+        filter: ?*const fn (name: []const u8, type: Type) bool,
+    ) Error!void,
     read: *const fn (
         self: *Resources,
         gpa: Allocator,
         io: std.Io,
         resource: *const Resource,
-    ) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError)![]const u8,
+    ) Error![]const u8,
+    cleanup: *const fn (self: *Resources, io: std.Io) void,
 },
 
 /// Create an empty file bundle including an internal arena allocator.
@@ -84,21 +86,24 @@ pub fn init(gpa: Allocator, io: std.Io) Allocator.Error!Resources {
         .by_word = .empty,
         .by_sentence = .empty,
         .folder = null,
-        .bundle_files = .empty,
         .used_resources = null,
         .used_resources_rwlock = .init,
         .string_bucket = .init(gpa),
         .rwlock = .init,
+        .open_bundles = .empty,
         .io = io,
         .vtable = .{
-            .load = &load,
+            .load = &loadDirectoryOrBundle,
             .read = &readResource,
+            .cleanup = &cleanup,
         },
     };
 }
 
 /// Cleanup the arena and any short lived objects used by this struct.
 pub fn deinit(self: *Resources) void {
+    self.vtable.cleanup(self, self.io);
+
     // String bucket used the gpa and needs `deinit()`.
     self.string_bucket.deinit();
 
@@ -113,42 +118,78 @@ pub fn deinit(self: *Resources) void {
 /// bundle or a resource directory.
 pub fn load(
     self: *Resources,
+    gpa: Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     path: []const u8,
-) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.Dir.OpenError || std.Io.Reader.Error)!void {
-    return self.vtable.load(self, io, dir, path);
+    filter: ?*const fn (name: []const u8, type: Type) bool,
+) Error!void {
+    return self.vtable.load(self, gpa, io, dir, path, filter);
+}
+
+fn loadDirectoryOrBundle(
+    self: *Resources,
+    gpa: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    filter: ?*const fn (name: []const u8, type: Type) bool,
+) Error!void {
+    var kind: ?enum { dir, file } = null;
+
+    if (path.len == 0) {
+        kind = .dir;
+    } else if (dir.openDir(io, path, .{})) |d| {
+        d.close(io);
+        kind = .dir;
+    } else |_| {}
+    if (kind == null) {
+        if (dir.openFile(io, path, .{})) |f| {
+            f.close(io);
+            kind = .file;
+        } else |_| {}
+    }
+
+    if (kind == null) return Error.InvalidBundleFile;
+
+    switch (kind.?) {
+        .dir => _ = try self.loadDirectory(gpa, io, dir, path, filter),
+        .file => try self.loadBundle(gpa, io, dir, path),
+    }
 }
 
 /// Load the table of contents of a resource bundle into memory.
-/// Returns `error.RepoBundleNotFound` if the `folder` does not exist.
+/// Returns `error.FileNotFound` if the `folder` does not exist.
 ///
 /// Adding resources is not thread safe, so `loadBundle` is not  thread safe.
-pub fn loadBundle(
+fn loadBundle(
     self: *Resources,
+    gpa: Allocator,
     io: std.Io,
-    bundle_file: []const u8,
-) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.Reader.Error)!void {
+    dir: std.Io.Dir,
+    path: []const u8,
+) Error!void {
+    _ = gpa;
     random.seed(io);
-
-    const bundle_filename: [:0]u8 = try self.arena.allocator().dupeSentinel(u8, bundle_file, 0);
-    errdefer self.arena.allocator().free(bundle_filename);
 
     var buffer: [300:0]u8 = undefined;
     var rbuffer: [4196:0]u8 = undefined;
     const e = std.builtin.Endian.little;
 
-    var file = std.Io.Dir.cwd().openFile(io, bundle_filename, .{}) catch |f| switch (f) {
+    var file = dir.openFile(io, path, .{}) catch |f| switch (f) {
         error.FileNotFound => {
-            err("Load bundle '{s}' failed. File does not exist.", .{bundle_file});
-            return error.RepoBundleNotFound;
+            err("Load bundle '{s}' failed. File does not exist.", .{path});
+            return error.FileNotFound;
         },
         else => |x| {
-            err("Load bundle '{s}' failed. Error: {any}", .{ bundle_file, x });
+            err("Load bundle '{s}' failed. Error: {any}", .{ path, x });
             return x;
         },
     };
-    defer file.close(io);
+    errdefer file.close(io);
+    var bundle_used: bool = false;
+
+    // Verify the header is a valid bundle file header
     var rb = file.reader(io, &rbuffer);
     const b1 = try rb.interface.takeInt(u8, e);
     const b2 = try rb.interface.takeInt(u8, e);
@@ -159,6 +200,7 @@ pub fn loadBundle(
     if (b1 + 1 != b3)
         return error.InvalidBundleFile;
 
+    // Read each table of contents entry.
     const entries = try rb.interface.takeInt(u24, e);
     for (0..entries) |_| {
         var r = try Resource.create(self.arena.allocator());
@@ -166,8 +208,7 @@ pub fn loadBundle(
         const resource_type = try rb.interface.takeInt(u8, e);
         r.resource = @fromBackingInt(@intCast(resource_type));
         r.uid = try rb.interface.takeInt(u64, e);
-        r.size = try rb.interface.takeInt(u32, e);
-        r.filename = bundle_filename;
+        const size = try rb.interface.takeInt(u32, e);
         const sentence_count = try rb.interface.takeInt(u8, e);
         for (0..sentence_count) |_| {
             const name_len: u8 = try rb.interface.takeInt(u8, e);
@@ -175,44 +216,73 @@ pub fn loadBundle(
             const text = try self.arena.allocator().dupe(u8, buffer[0..name_len]);
             try r.sentences.append(self.arena.allocator(), text);
         }
-        r.bundle_offset = try rb.interface.takeInt(u64, e);
+        r.location = .{ .bundle = .{
+            .bundle = file,
+            .filename = try self.string_bucket.addZ(path),
+            .size = size,
+            .offset = try rb.interface.takeInt(u64, e),
+        } };
 
-        try self.registerResource(r, null);
+        try self.registerResource(r);
+
+        if (!bundle_used) {
+            try self.open_bundles.ensureTotalCapacity(self.arena.allocator(), 10);
+            try self.open_bundles.append(self.arena.allocator(), file);
+            bundle_used = true;
+        }
     }
-
-    try self.bundle_files.append(self.arena.allocator(), bundle_filename);
 }
 
-/// Internal function that adds a newly loaded resource into the indexes.
+/// Bypass the vtable and load bundle contents using the built in
+/// zig native bundle loading code. Under normal usage, `load()`
+/// should be called instead of this function.
+pub fn internalLoadBundle(
+    self: *Resources,
+    gpa: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) Error!bool {
+    // Share `loadDirectory()` for specialised code needing to bypass the vtable.
+    return self.loadBundle(gpa, io, dir, path);
+}
+
+/// Register the discovery of a directory resource or file in a bundle. Called
+/// by `loadBundle()` or `loadDirectory()` as part of the `load()` process.
 ///
 ///  - `r` should contain a fully loaded resource
-///  - `filename` contains just the name part of a file with no extension,
-///    only if the resource was loaded from a file.
+///  - `r.location` must point to a folder/file or bundle/slice
 ///
 pub fn registerResource(
     self: *Resources,
     r: *Resource,
-    filename: ?[]const u8,
 ) (error{ OutOfMemory, ReadMetadataFailed } || Error)!void {
+    if (r.location == .unknown) {
+        err("registerResource requires a valid resource.", .{});
+        return;
+    }
+
     try self.rwlock.lock(self.io);
     defer self.rwlock.unlock(self.io);
 
     if (self.by_uid.contains(r.uid)) {
-        err("duplicated uid={f} bundle_offset={d} filename={s}", .{
+        err("duplicated uid={f} type={t} bundle_offset={d} filename={s}", .{
             base62.writer(u64, r.uid),
-            r.bundle_offset orelse 0,
-            r.filename orelse "",
+            r.location,
+            if (r.location == .bundle) r.location.bundle.offset else 0,
+            if (r.location == .folder) r.location.folder.filename else "",
         });
         r.destroy(self.arena.allocator());
         return;
     }
     try self.by_uid.put(self.arena.allocator(), r.uid, r);
 
-    if (filename != null) {
-        self.by_sentence.add(self.arena.allocator(), filename.?, r) catch |e| {
+    if (r.location == .folder and r.location.folder.filename.len > 0) {
+        const file_split = FilenameComponents.split(r.location.folder.filename);
+        self.by_sentence.add(self.arena.allocator(), file_split.name, r) catch |e| {
             err("error: invalid metadata in file {f} {s} {t}", .{
                 base62.writer(u64, r.uid),
-                filename orelse "",
+                r.location.folder.filename,
                 e,
             });
             return error.ReadMetadataFailed;
@@ -220,13 +290,12 @@ pub fn registerResource(
     }
 
     for (r.sentences.items) |sentence| {
-        if (filename != null and std.mem.eql(u8, filename.?, sentence))
+        if (r.location == .folder and std.mem.eql(u8, r.location.folder.filename, sentence))
             continue;
         self.by_sentence.add(self.arena.allocator(), sentence, r) catch |e| {
-            err("invalid metadata in resource {f}. bundle_offset={d} filename={s} Error: {any}\n", .{
+            err("invalid metadata in resource {f}. filename={s} Error: {any}\n", .{
                 base62.writer(u64, r.uid),
-                r.bundle_offset orelse 0,
-                r.filename orelse "",
+                if (r.location == .folder) r.location.folder.filename else "",
                 e,
             });
             return error.ReadMetadataFailed;
@@ -239,10 +308,9 @@ pub fn registerResource(
     var buffer: [40:0]u8 = undefined;
     const uid_string = base62.encode(u64, r.uid, &buffer);
     self.by_sentence.add(self.arena.allocator(), uid_string, r) catch |e| {
-        err("Error adding resource {f} uid sentence. bundle_offset={d} filename={s} Error: {any}\n", .{
+        err("Error adding resource {f} uid sentence. filename={s} Error: {any}\n", .{
             base62.writer(u64, r.uid),
-            r.bundle_offset orelse 0,
-            r.filename orelse "",
+            if (r.location == .folder) r.location.folder.filename else "",
             e,
         });
         return error.ReadMetadataFailed;
@@ -276,10 +344,12 @@ pub fn saveBundle(
     self: *Resources,
     gpa: Allocator,
     io: std.Io,
-    filename: []const u8,
+    dir: std.Io.Dir,
+    path: []const u8,
     resources: std.AutoHashMapUnmanaged(u64, *const Resource),
     options: *const SaveOptions,
-    cache: []const u8,
+    cache_dir: std.Io.Dir,
+    cache_path: []const u8,
 ) (Allocator.Error || Error || std.Io.File.OpenError ||
     std.Io.Writer.Error || std.Io.Writer.Error || std.Io.Reader.Error ||
     std.Io.File.SeekError || std.Io.Reader.Error || std.Io.Writer.Error ||
@@ -288,8 +358,8 @@ pub fn saveBundle(
     std.Io.File.Reader.Error || error{FfmpegFailure} || Wav.Error)!void {
     random.seed(io);
 
-    const cache_dir = std.Io.Dir.openDirAbsolute(io, cache, .{ .iterate = false }) catch |f| {
-        err("Failed to access cache folder: {s} {any}", .{ cache, f });
+    const cache = cache_dir.openDir(io, cache_path, .{ .iterate = false }) catch |f| {
+        err("Failed to access cache folder: {s} {any}", .{ cache_path, f });
         return f;
     };
 
@@ -320,43 +390,50 @@ pub fn saveBundle(
             continue;
         }
 
-        if (self.folder == null) {
-            err("saveBundle currently depends on `self.folder` pointing to a resource folder.", .{});
-            continue;
-        }
-
-        if (resource.filename == null) {
-            err("Resource object missing filename: {s}. Resource probably lives in a bundle.", .{uid});
-            continue;
-        }
-
-        const file = self.folder.?.openFile(io, resource.filename.?, .{ .mode = .read_only }) catch |e| {
-            err("Repo file missing: {s}", .{uid});
-            return e;
-        };
-        defer file.close(io);
-
         var add_size: usize = 0;
         var add_type = resource.resource;
         var add_cache = false;
 
-        const stat = try file.stat(io);
+        // add_size starts as the actual resource size
+        switch (resource.location) {
+            .bundle => |*b| {
+                add_size = b.size;
+            },
+            .folder => |*f| {
+                const file = f.dir.openFile(io, f.filename, .{ .mode = .read_only }) catch |e| {
+                    err("Repo file missing: {s}", .{uid});
+                    return e;
+                };
+                defer file.close(io);
+                const stat = try file.stat(io);
+                add_size = stat.size;
+            },
+            .unknown => {
+                err("saveBundle resources list contains invalid resource. uid={q}", .{uid});
+                continue;
+            },
+        }
+
         if (options.preserveResource(resource.uid)) {
-            add_size = stat.size;
+            // dont resize, trim or alter.
         } else if (resource.resource == .wav and options.audio == .ogg) {
             const name = try std.fmt.bufPrint(&buff2, "{s}.ogg", .{uid});
             //debug("check cache for: {s}", .{name});
-            if (try cache_has_file(io, cache_dir, name)) |cache_size| {
+            if (try cache_has_file(io, cache, name)) |cache_size| {
                 add_size = cache_size;
             } else {
                 std.log.info("generating ogg for {s} wav. {s} normalised={any}", .{ name, uid, options.normalise_audio });
                 const processed = generate_ogg_audio(gpa, io, resource, self, options) catch |f| {
-                    err("generate_ogg_audio_failed. {any} Skipping {s}. {s}", .{ f, uid, resource.filename.? });
+                    err("generate_ogg_audio_failed. {any} Skipping {s}. {s}", .{
+                        f,
+                        uid,
+                        if (resource.location == .folder) resource.location.folder.filename else "",
+                    });
                     std.process.exit(1);
                 };
                 std.log.info("generated ogg for {s} size={Bi:.2}", .{ name, processed.len });
                 defer gpa.free(processed);
-                try writeFile(io, cache_dir, name, processed);
+                try writeFile(io, cache, name, processed);
                 add_size = processed.len;
             }
             add_cache = true;
@@ -364,7 +441,7 @@ pub fn saveBundle(
         } else if ((resource.resource == .jpg or resource.resource == .png) and options.image == .jpg) {
             const name = try std.fmt.bufPrint(&buff2, "{s}.jpg", .{uid});
             //debug("check cache for: {s}", .{name});
-            if (try cache_has_file(io, cache_dir, name)) |cache_size| {
+            if (try cache_has_file(io, cache, name)) |cache_size| {
                 add_size = cache_size;
             } else {
                 const processed = exportImage(
@@ -380,16 +457,16 @@ pub fn saveBundle(
                     continue;
                 };
                 defer gpa.free(processed);
-                debug("generated jpg {s} for {t} ({d} to {d} bytes)", .{ filename, resource.resource, add_size, processed.len });
-                try writeFile(io, cache_dir, name, processed);
+                debug("generated jpg {s} for {t} ({d} to {d} bytes)", .{ path, resource.resource, add_size, processed.len });
+                try writeFile(io, cache, name, processed);
                 add_size = processed.len;
             }
             add_cache = true;
             add_type = .jpg;
-        } else if ((resource.resource == .jpg or resource.resource == .png) and options.image == .large_to_jpg and stat.size > large_image_max_size) {
+        } else if ((resource.resource == .jpg or resource.resource == .png) and options.image == .large_to_jpg and add_size > large_image_max_size) {
             const name = try std.fmt.bufPrint(&buff2, "{s}.jpg", .{uid});
             //debug("check cache for: {s}", .{name});
-            if (try cache_has_file(io, cache_dir, name)) |cache_size| {
+            if (try cache_has_file(io, cache, name)) |cache_size| {
                 add_size = cache_size;
             } else {
                 const processed = exportImage(
@@ -405,14 +482,12 @@ pub fn saveBundle(
                     continue;
                 };
                 defer gpa.free(processed);
-                debug("generated jpg {s} for {t} ({d} to {d} bytes)", .{ filename, resource.resource, add_size, processed.len });
-                try writeFile(io, cache_dir, name, processed);
+                debug("generated jpg {s} for {t} ({d} to {d} bytes)", .{ path, resource.resource, add_size, processed.len });
+                try writeFile(io, cache, name, processed);
                 add_size = processed.len;
             }
             add_cache = true;
             add_type = .jpg;
-        } else {
-            add_size = stat.size;
         }
 
         //debug("adding file: {s} size={d} type={t}", .{ uid, add_size, add_type });
@@ -502,8 +577,8 @@ pub fn saveBundle(
         try append_u64(&header, header_size + item.file_index, gpa);
     }
 
-    const output = std.Io.Dir.cwd().createFile(io, filename, .{ .truncate = true }) catch |e| {
-        err("Failed to create repo bundle file: {s} {any}", .{ filename, e });
+    const output = dir.createFile(io, path, .{ .truncate = true }) catch |e| {
+        err("Failed to create repo bundle file: {s} {any}", .{ path, e });
         return e;
     };
     var buffer: [1024]u8 = undefined;
@@ -516,7 +591,7 @@ pub fn saveBundle(
         var data: []const u8 = &.{};
         if (item.cached) {
             const cache_name = try std.fmt.bufPrint(&buff2, "{s}.{s}", .{ uid, item.type.extension() });
-            data = try cache_dir.readFileAlloc(io, cache_name, gpa, .unlimited);
+            data = try cache.readFileAlloc(io, cache_name, gpa, .unlimited);
         } else {
             data = try self.read(gpa, io, item.resource);
         }
@@ -545,21 +620,14 @@ fn header_contains(items: []BundleResource, uid: u64) bool {
 /// does not exist.
 ///
 /// Adding resources is not thread safe, so `loadBundle` is not  thread safe.
-pub fn loadDirectory(
+fn loadDirectory(
     self: *Resources,
     gpa: Allocator,
     io: std.Io,
-    dir: *const std.Io.Dir,
+    dir: std.Io.Dir,
     folder: []const u8,
     filter: ?*const fn (name: []const u8, type: Type) bool,
-) (Error || error{
-    OutOfMemory,
-    Utf8InvalidStartByte,
-    Utf8ExpectedContinuation,
-    Utf8OverlongEncoding,
-    Utf8EncodesSurrogateHalf,
-    Utf8CodepointTooLarge,
-} || std.Io.File.OpenError || std.Io.File.StatError || std.fmt.BufPrintError || Error)!bool {
+) Error!bool {
     const path = if (folder.len == 0) "." else folder;
     var loc = dir.openDir(io, path, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => {
@@ -624,13 +692,14 @@ pub fn loadDirectory(
             });
         }
 
-        var resource = try Resource.create(self.arena.allocator());
-        resource.load(
+        var resource: *Resource = try Resource.create(self.arena.allocator());
+        errdefer resource.destroy(self.arena.allocator());
+        resource.* = Resource.initFromFolder(
             gpa,
             self.arena.allocator(),
             io,
-            loc,
-            file.name,
+            loc, // directory containing the file.
+            file.name, // full filename as it appears on disk.
             file_split.name,
             file_split.extension,
             &self.string_bucket,
@@ -648,10 +717,25 @@ pub fn loadDirectory(
             continue;
         }
 
-        try self.registerResource(resource, file_split.name);
+        try self.registerResource(resource);
     }
 
     return true;
+}
+
+/// Bypass the vtable and load directory contents using the built in
+/// zig native directory loading code. Under normal usage, `load()`
+/// should be called instead of this function.
+pub fn internalLoadDirectory(
+    self: *Resources,
+    gpa: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    folder: []const u8,
+    filter: ?*const fn (name: []const u8, type: Type) bool,
+) Error!bool {
+    // Share `loadDirectory()` for specialised code needing to bypass the vtable.
+    return self.loadDirectory(gpa, io, dir, folder, filter);
 }
 
 /// Repeatedly generate a uid until we find a uid that does not exist
@@ -902,7 +986,12 @@ pub fn read(
     gpa: Allocator,
     io: std.Io,
     resource: *const Resource,
-) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError)![]const u8 {
+) Error![]const u8 {
+    if (resource.location == .unknown) {
+        err("read resource expects a resource to be from a bundle or folder..", .{});
+        return Error.FailedReadingRepo;
+    }
+
     {
         try self.used_resources_rwlock.lock(io);
         defer self.used_resources_rwlock.unlock(io);
@@ -914,38 +1003,45 @@ pub fn read(
     return self.vtable.read(self, gpa, io, resource);
 }
 
-fn readResource(
+/// Close any open file handles..
+fn cleanup(
     self: *Resources,
+    io: std.Io,
+) void {
+    for (self.open_bundles.items) |file| {
+        file.close(io);
+    }
+}
+
+/// Read a resource as a file on disk or a slice from a bundle.
+fn readResource(
+    _: *Resources,
     gpa: Allocator,
     io: std.Io,
     resource: *const Resource,
-) (Error || Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.Reader.Error || std.Io.File.SeekError || std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError)![]const u8 {
-
-    // If the file was found in a resource bundle, a byte offset
-    // into the bundle is available to use to load the file data.
-    if (resource.bundle_offset) |bundle_offset| {
-        // Resource has an offset pointer into a bundle, read the bundle.
-        return try load_file_byte_slice(
-            gpa,
-            io,
-            resource.filename.?,
-            bundle_offset,
-            resource.size,
-        );
+) Error![]const u8 {
+    switch (resource.location) {
+        .bundle => |*b| {
+            // Resource is a slice in a bundle. Read the slice from the bundle.
+            return try readFileSlice(
+                gpa,
+                io,
+                b.bundle,
+                b.filename,
+                b.offset,
+                b.size,
+            );
+        },
+        .folder => |*f| {
+            // Resource is a file named in a folder. Read as a file
+            return try f.dir.readFileAlloc(io, f.filename, gpa, .unlimited);
+        },
+        .unknown => {
+            // This should never occur.
+            err("Resource has neither a filename or bundle offset.", .{});
+            unreachable;
+        },
     }
-
-    // If a file was loaded using `loadDirectory` the resources
-    // has a filename to use to load the file data.
-    if (self.folder) |folder| {
-        if (resource.filename) |filename| {
-            // Resource has a filename, read a file.
-            return try folder.readFileAlloc(io, filename, gpa, .unlimited);
-        }
-    }
-
-    // This should never occur.
-    err("Resource has neither a filename or bundle offset.", .{});
-    unreachable;
 }
 
 /// `SearchCategory` is a search filter option.
@@ -1016,11 +1112,14 @@ pub const Error = error{
     QueryEncodingError,
     ReadRepoFileFailed,
     ReadMetadataFailed,
-    RepoBundleNotFound,
+    FileNotFound,
     RepoDirectoryNotFound,
     ResourceHasNoFilename,
     UnknownImageOrientation,
-};
+} || Allocator.Error || std.Io.File.OpenError ||
+    std.Io.File.StatError || std.fmt.BufPrintError ||
+    std.Io.Reader.Error || std.Io.File.SeekError ||
+    std.Io.Reader.LimitedAllocError || std.Io.Dir.ReadFileAllocError;
 
 /// `SaveOptions` provides export configuration options to `saveBundle()`.
 pub const SaveOptions = struct {
@@ -1152,6 +1251,45 @@ const BundleResource = struct {
     file_index: usize, // Position of file inside bundle not including header size.
 };
 
+pub fn readFileSlice(
+    allocator: Allocator,
+    io: std.Io,
+    bundle_file: std.Io.File,
+    original_bundle_name: []const u8,
+    offset: usize,
+    size: usize,
+) (Allocator.Error || std.Io.File.OpenError || std.Io.Reader.Error || std.Io.File.StatError || std.Io.File.SeekError || Resources.Error)![]u8 {
+    var tmp: [1024 * 5]u8 = undefined;
+    var reader = bundle_file.reader(io, &tmp);
+    reader.seekTo(offset) catch |e| {
+        err("Seek file failed: {s} {d} {d} Error: {any}", .{ original_bundle_name, offset, size, e });
+        return e;
+    };
+    return reader.interface.readAlloc(allocator, size);
+}
+
+pub fn loadFolderFileSlice(
+    allocator: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    filename: []const u8,
+    offset: usize,
+    size: usize,
+) (Allocator.Error || std.Io.File.OpenError || std.Io.Reader.Error || std.Io.File.StatError || std.Io.File.SeekError || Resources.Error)![]u8 {
+    const file = dir.openFile(io, filename, .{ .mode = .read_only }) catch |e| {
+        err("Repo file missing: {s}", .{filename});
+        return e;
+    };
+    defer file.close(io);
+    var tmp: [1024 * 5]u8 = undefined;
+    var reader = file.reader(io, &tmp);
+    reader.seekTo(offset) catch |e| {
+        err("Seek file failed: {s} {d} {d} Error: {any}", .{ filename, offset, size, e });
+        return e;
+    };
+    return reader.interface.readAlloc(allocator, size);
+}
+
 fn ignore_file(text: []const u8) bool {
     if (std.mem.eql(u8, ".gitignore", text)) return true;
     if (std.mem.eql(u8, ".DS_Store", text)) return true;
@@ -1174,7 +1312,6 @@ test init {
     defer resources.deinit();
 
     try expectEqual(0, resources.by_uid.count());
-    try expectEqual(0, resources.bundle_files.items.len);
 }
 
 test "load_resource image" {
@@ -1189,8 +1326,7 @@ test "load_resource image" {
 
     const file = "GzeBWE.png";
     const info = Resources.FilenameComponents.split(file);
-    var resource: Resource = .empty;
-    try resource.load(
+    var resource = try Resource.initFromFolder(
         gpa,
         gpa,
         io,
@@ -1203,7 +1339,7 @@ test "load_resource image" {
     defer resource.deinit(gpa);
 
     try expectEqual(3989967536, resource.uid);
-    try expectEqualStrings(file, resource.filename.?);
+    try expectEqualStrings(file, resource.location.folder.filename);
     try expectEqual(.png, resource.resource);
     try expectEqual(true, resource.visible);
     try expectEqualStrings("jay", resource.copyright.?);
@@ -1228,8 +1364,7 @@ test "load_resource audio" {
     try expectEqualStrings("jay~ἄρτος", info.name);
     try expectEqual(.wav, info.extension);
 
-    var resource: Resource = .empty;
-    try resource.load(
+    var resource = try Resource.initFromFolder(
         gpa,
         gpa,
         io,
@@ -1245,7 +1380,7 @@ test "load_resource audio" {
     try expectEqual(true, resource.visible);
     try expectEqual(.wav, resource.resource);
     try expectEqual(1, resource.sentences.items.len);
-    try expectEqualStrings(file, resource.filename.?);
+    try expectEqualStrings(file, resource.location.folder.filename);
     try expectEqualStrings("ἄρτος", resource.sentences.items[0]);
 }
 
@@ -1257,7 +1392,7 @@ test "search resources" {
     defer resources.deinit();
     const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").repo, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "", null);
+    _ = try resources.load(gpa, io, dir, "", null);
 
     var buffer: [10]*Resource = undefined;
     var results = try resources.search("ἄγγελος", .any, &buffer);
@@ -1343,7 +1478,7 @@ test "ignore_not_visible" {
     defer resources.deinit();
     const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
+    _ = try resources.load(gpa, io, dir, "repo/", null);
 
     var buffer: [10]*Resource = undefined;
 
@@ -1366,7 +1501,7 @@ test "font_lookup" {
     defer resources.deinit();
     const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").repo, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "", null);
+    _ = try resources.load(gpa, io, dir, "", null);
 
     {
         // Basic search
@@ -1409,7 +1544,7 @@ test "lookup_newest" {
     defer resources.deinit();
     const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
+    _ = try resources.load(gpa, io, dir, "repo/", null);
 
     {
         // Filtered lookup
@@ -1441,7 +1576,7 @@ test "file_with_full_stop" {
     defer resources.deinit();
     const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
+    _ = try resources.load(gpa, io, dir, "repo/", null);
 
     var buffer: [10]*Resource = undefined;
 
@@ -1480,7 +1615,10 @@ test "file_name_split" {
 test "bundle" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const TEST_BUNDLE_FILENAME: []const u8 = "/tmp/bundle.bd";
+    const TEST_BUNDLE_FILENAME: []const u8 = "bundle.bd";
+    var tmpDir = std.testing.tmpDir(.{});
+    defer tmpDir.cleanup();
+
     var data1: []const u8 = "";
     var data2: []const u8 = "";
     var data1b: []const u8 = "";
@@ -1491,7 +1629,7 @@ test "bundle" {
         defer resources.deinit();
         const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
         defer dir.close(io);
-        _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
+        _ = try resources.load(gpa, io, dir, "repo/", null);
 
         try expectEqual(412, resources.by_sentence.index.count());
 
@@ -1533,12 +1671,19 @@ test "bundle" {
         try resources.saveBundle(
             gpa,
             io,
-            TEST_BUNDLE_FILENAME,
+            tmpDir.dir, //           bundle dir
+            TEST_BUNDLE_FILENAME, // bundle filename
             resources.used_resources.?,
             &.{},
-            "/tmp/",
+            tmpDir.dir, // cache dir
+            ".", //        cache path
         );
+
+        try expectEqual(2, resources.used_resources.?.count());
     }
+
+    const stat = try tmpDir.dir.statFile(io, TEST_BUNDLE_FILENAME, .{});
+    try expectEqual(110, stat.size);
 
     defer gpa.free(data1);
     defer gpa.free(data2);
@@ -1547,7 +1692,8 @@ test "bundle" {
         var resources: Resources = try .init(gpa, io);
         defer resources.deinit();
         resources.used_resources = .empty;
-        try resources.loadBundle(io, TEST_BUNDLE_FILENAME);
+        try resources.load(gpa, io, tmpDir.dir, TEST_BUNDLE_FILENAME, null);
+        try expectEqual(2, resources.by_uid.count());
 
         var buffer: [10]*Resource = undefined;
 
@@ -1606,17 +1752,14 @@ const random = @import("root.zig").random;
 const exportImage = @import("export_image.zig").exportImage;
 
 const Resource = @import("Resource.zig");
-const load_file_byte_slice = Resource.load_file_byte_slice;
-const load_folder_file_bytes = Resource.load_folder_file_bytes;
-const writeFile = Resource.writeFile;
 const cache_has_file = Resource.cache_has_file;
-const trimSentence = Resource.trimSentence;
 const lessThan = Resource.lessThan;
+const trimSentence = Resource.trimSentence;
+const writeFile = Resource.writeFile;
 
 pub const Type = @import("Type.zig").Type;
 
 const Parser = @import("praxis").Parser;
-const BoundedArray = @import("praxis").BoundedArray;
 const SearchIndex = @import("praxis").SearchIndex;
 const Normaliser = @import("praxis").Normaliser;
 

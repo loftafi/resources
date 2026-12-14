@@ -78,7 +78,7 @@ resository folder.
 var bucket = try Resources.create(gpa);
 defer bucket.destroy();
 
-_ = bucket.loadDirectory(folder) catch |e| {
+_ = bucket.load(folder) catch |e| {
     std.debug.print("error {any} while loading {s}\n", .{ e, folder });
     return Error.FailedReadingRepo;
 };
@@ -93,7 +93,7 @@ In the final release, bundle your resorces and load them from the bundle.
 // Load a resource bundle of files.
 var bucket = try Resources.create(gpa);
 defer bucket.destroy();
-_ = bucket.loadBundle("/path/to/bundle.bd") catch |e|;
+_ = bucket.load("/path/to/bundle.bd") catch |e|;
     std.debug.print("error {any} while loading bundle\n", .{ e });
     return Error.FailedReadingRepo;
 };
@@ -106,11 +106,7 @@ adding it to the `resources.used_resources`
 
 ```zig
 if (try bucket.lookupRandom("payer1", .jpg)) |image| {
-    const data = bucket.loadResource(io, image, gpa) catch |e| switch(e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound => return error.ResourceNotFound,
-        else => error.ResourceReadError,
-    };
+    const data = try bucket.read(gpa, io, image);
 }
 ```
 

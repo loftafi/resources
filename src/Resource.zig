@@ -30,14 +30,40 @@ sentences: ArrayList([]const u8),
 /// The type of data found in this resource.
 resource: Type,
 
-/// Name of actual file, or bundle filename containing the file.
-filename: ?[:0]u8 = null,
+/// Describes how to read this resource data.
+location: union(DataType) {
+    folder: struct {
+        /// Directory containing the file.
+        dir: std.Io.Dir,
 
-/// If this record is inside a bundle, what is the byte offset for this resource.
-bundle_offset: ?u64 = null,
+        /// Name of on disk file.
+        filename: [:0]const u8,
+    },
+    bundle: struct {
+        bundle: std.Io.File,
 
-/// If this record is inside a bundle, what is the byte length of this resource.
-size: usize = 0,
+        /// Bundle file that contains this resource. Held in an arena string
+        /// bucket. No need to free.
+        filename: [:0]const u8,
+
+        /// Bundle file byte offset for this resource.
+        offset: u64,
+
+        /// Bundle file byte length for this resource.
+        size: usize = 0,
+    },
+    unknown: void,
+},
+
+/// Describes how to read the resource contents.
+const DataType = enum {
+    /// `Resource` data is a file in a folder.
+    folder,
+    /// `Resource` data is a slice of a bundle.
+    bundle,
+    /// `Resource` struct is not yet initialised.
+    unknown,
+};
 
 pub const empty: Resource = .{
     .uid = 0,
@@ -47,9 +73,7 @@ pub const empty: Resource = .{
     .copyright = null,
     .link = null,
     .sentences = .empty,
-    .filename = null,
-    .bundle_offset = null,
-    .size = 0,
+    .location = .unknown,
 };
 
 /// Create a `Resource` initialised with the `.empty` placeholder settings.
@@ -72,18 +96,11 @@ pub fn deinit(self: *Resource, allocator: Allocator) void {
         allocator.free(s);
     }
     self.sentences.deinit(allocator);
-
-    if (self.bundle_offset == null)
-        if (self.filename != null)
-            allocator.free(self.filename.?);
-
     self.* = undefined;
 }
 
-/// Load a data file from the resources folder into the search index.
-/// If the file has an associated metadata file, also load the metadata.
-pub fn load(
-    self: *Resource,
+/// Load a resources metadata and metadata file.
+pub fn initFromFolder(
     gpa: Allocator,
     arena: Allocator,
     io: std.Io,
@@ -92,74 +109,60 @@ pub fn load(
     file_name_part: []const u8,
     file_type: Type,
     string_bucket: *StringBucket,
-) (error{OutOfMemory} || Resources.Error || std.Io.File.StatError || std.Io.File.OpenError || std.fmt.BufPrintError)!void {
-    if (filename.len > 0) self.filename = try arena.dupeSentinel(u8, filename, 0);
+) (error{OutOfMemory} || Resources.Error || std.Io.File.StatError || std.Io.File.OpenError || std.fmt.BufPrintError)!Resource {
+    var uid: usize = 0;
+    var date: usize = 0;
+    var copyright: ?[]const u8 = null;
+    var link: ?[]const u8 = null;
+    var visible: bool = true;
+    var sentences: std.ArrayList([]const u8) = .empty;
+    errdefer sentences.deinit(arena);
 
-    self.resource = file_type;
+    std.debug.assert(filename.len > 0);
 
     if (file_type == .wav) {
         if (extract_wav_name(filename)) |sentence| {
             const sentence_nfc = try Normalize.nfc(gpa, sentence);
             defer sentence_nfc.deinit(gpa);
-            try self.addSentence(arena, sentence_nfc.slice);
+            try addSentence(arena, &sentences, sentence_nfc.slice);
         }
     }
 
     // Check if there is a metadata file to load.
     var buf: [max_filename_length]u8 = undefined;
     const metadata_file = std.fmt.bufPrint(&buf, "{s}.txt", .{file_name_part}) catch return error.FilenameTooLong;
-    const data = folder.readFileAlloc(io, metadata_file, gpa, .unlimited) catch |e| {
-        if (e == error.FileNotFound) {
-            // If no metadata file exists, default to visible
-            self.visible = true;
-            if (self.uid == 0 and file_type == .wav) {
-                self.uid = try hashUid(io, folder, file_name_part, filename);
-            }
-            return;
-        } else {
-            return error.ReadMetadataFailed;
+    const source_data = folder.readFileAlloc(io, metadata_file, gpa, .unlimited) catch |e| {
+        if (e != error.FileNotFound) return error.ReadMetadataFailed;
+        if (uid == 0 and file_type == .wav) {
+            uid = try hashUid(io, folder, file_name_part, filename);
         }
+        return .{
+            .uid = uid,
+            .visible = visible,
+            .date = date,
+            .copyright = copyright,
+            .link = link,
+            .sentences = sentences,
+            .resource = file_type,
+            .location = .{ .folder = .{
+                .dir = folder,
+                .filename = try string_bucket.addZ(filename),
+            } },
+        };
     };
-    defer gpa.free(data);
-    const data_nfc = try Normalize.nfc(gpa, data);
+    defer gpa.free(source_data);
+    const data_nfc = try Normalize.nfc(gpa, source_data);
     defer data_nfc.deinit(gpa);
 
-    if (data.len != data_nfc.slice.len) {
+    if (source_data.len != data_nfc.slice.len) {
         warn("metadata file {s} is not nfc.", .{metadata_file});
         writeFile(io, folder, filename, data_nfc.slice) catch {
             warn("update metadata file {s} to nfc failed.", .{metadata_file});
         };
     }
 
-    return self.readMetadata(arena, data_nfc.slice, string_bucket);
-}
+    var text = data_nfc.slice;
 
-/// Form a uid from the name of the file and the size of the file. Not
-/// perfect, but it is faster than continually hashing entire files
-fn hashUid(
-    io: std.Io,
-    folder: std.Io.Dir,
-    file_name_part: []const u8,
-    filename: []const u8,
-) (std.Io.File.StatError || std.Io.File.OpenError)!u64 {
-    var buff: [40]u8 = undefined;
-    const stat = try folder.statFile(io, filename, .{ .follow_symlinks = false });
-    const size_info = try std.fmt.bufPrint(&buff, "{d}", .{stat.size});
-    var sha256 = std.crypto.hash.sha2.Sha256.init(.{});
-    sha256.update(file_name_part);
-    sha256.update(size_info);
-    const data = sha256.finalResult();
-    return @bitCast(data[0..8].*);
-}
-
-/// Update fields of this object using metadata fileds in a text file.
-fn readMetadata(
-    self: *Resource,
-    allocator: Allocator,
-    data: []const u8,
-    string_bucket: *StringBucket,
-) (error{ InvalidResourceUID, ReadMetadataFailed, MetadataMissing } || Allocator.Error)!void {
-    var text = data;
     while (text.len > 0) {
 
         // Read the field
@@ -184,64 +187,96 @@ fn readMetadata(
         if (value.len == 0) continue;
 
         switch (field) {
-            's', 'S' => try self.addSentence(allocator, value),
-            'c', 'C' => self.copyright = try string_bucket.add(value),
-            'v', 'V' => self.visible = isTrue(value),
-            'd', 'D' => self.date = std.fmt.parseInt(usize, value, 10) catch return error.ReadMetadataFailed,
-            'l', 'L' => self.link = try allocator.dupe(u8, value),
+            's', 'S' => try addSentence(arena, &sentences, value),
+            'c', 'C' => copyright = try string_bucket.add(value),
+            'v', 'V' => visible = isTrue(value),
+            'd', 'D' => date = std.fmt.parseInt(usize, value, 10) catch return error.ReadMetadataFailed,
+            'l', 'L' => link = try arena.dupe(u8, value),
             'i', 'I' => {
                 if (value.len > max_uid_length) {
-                    self.uid = base62.decode(u64, value[0..max_uid_length]) catch {
+                    uid = base62.decode(u64, value[0..max_uid_length]) catch {
                         return error.InvalidResourceUID;
                     };
                     continue;
                 } else {
-                    self.uid = base62.decode(u64, value) catch {
+                    uid = base62.decode(u64, value) catch {
                         return error.InvalidResourceUID;
                     };
                 }
-                if (self.uid == 0) return error.InvalidResourceUID;
+                if (uid == 0) return error.InvalidResourceUID;
             },
             else => {
-                err("Unexpected field {c} in metadata." , .{field});
-                err("Unexpected field in data: {s}" , .{data});
+                err("Unexpected field {c} in metadata.", .{field});
+                err("Unexpected field in data: {s}", .{data_nfc.slice});
                 return error.ReadMetadataFailed;
             },
         }
     }
+
+    return .{
+        .uid = uid,
+        .visible = visible,
+        .date = date,
+        .copyright = copyright,
+        .link = link,
+        .sentences = sentences,
+        .resource = file_type,
+        .location = .{ .folder = .{
+            .dir = folder,
+            .filename = try string_bucket.addZ(filename),
+        } },
+    };
+}
+
+/// Form a uid from the name of the file and the size of the file. Not
+/// perfect, but it is faster than continually hashing entire files
+fn hashUid(
+    io: std.Io,
+    folder: std.Io.Dir,
+    file_name_part: []const u8,
+    filename: []const u8,
+) (std.Io.File.StatError || std.Io.File.OpenError)!u64 {
+    var buff: [40]u8 = undefined;
+    const stat = try folder.statFile(io, filename, .{ .follow_symlinks = false });
+    const size_info = try std.fmt.bufPrint(&buff, "{d}", .{stat.size});
+    var sha256 = std.crypto.hash.sha2.Sha256.init(.{});
+    sha256.update(file_name_part);
+    sha256.update(size_info);
+    const data = sha256.finalResult();
+    return @bitCast(data[0..8].*);
 }
 
 /// Attach a sentence to this resource, ensuring that no duplicate
 /// sentences are added. If non-significant punctuation is found at the
 /// end of this sentence, also attach a non punctuated version.
 fn addSentence(
-    self: *Resource,
     allocator: Allocator,
+    sentences: *std.ArrayList([]const u8),
     text: []const u8,
 ) (error{MetadataMissing} || Allocator.Error)!void {
     if (text.len == 0) return error.MetadataMissing;
 
     var found = false;
-    for (self.sentences.items) |i| {
+    for (sentences.items) |i| {
         if (std.mem.eql(u8, text, i)) {
             found = true;
             break;
         }
     }
     if (!found)
-        try self.sentences.append(allocator, try allocator.dupe(u8, text));
+        try sentences.append(allocator, try allocator.dupe(u8, text));
 
     if (trimSentence(text)) |trim| {
         if (trim.len > 0) {
             found = false;
-            for (self.sentences.items) |i| {
+            for (sentences.items) |i| {
                 if (std.mem.eql(u8, trim, i)) {
                     found = true;
                     break;
                 }
             }
             if (!found)
-                try self.sentences.append(allocator, try allocator.dupe(u8, trim));
+                try sentences.append(allocator, try allocator.dupe(u8, trim));
         }
     }
 }
@@ -361,27 +396,6 @@ pub fn cache_has_file(
     return stat.size;
 }
 
-pub fn load_file_byte_slice(
-    allocator: Allocator,
-    io: std.Io,
-    filename: []const u8,
-    offset: usize,
-    size: usize,
-) (Allocator.Error || std.Io.File.OpenError || std.Io.Reader.Error || std.Io.File.StatError || std.Io.File.SeekError || Resources.Error)![]u8 {
-    const file = std.Io.Dir.cwd().openFile(io, filename, .{ .mode = .read_only }) catch |e| {
-        err("Repo file missing: {s}", .{filename});
-        return e;
-    };
-    defer file.close(io);
-    var tmp: [1024 * 5]u8 = undefined;
-    var reader = file.reader(io, &tmp);
-    reader.seekTo(offset) catch |e| {
-        err("Seek file failed: {s} {d} {d} Error: {any}", .{ filename, offset, size, e });
-        return e;
-    };
-    return reader.interface.readAlloc(allocator, size);
-}
-
 test "read resource info" {
     const text = "i:f43ih\nd:202309072345\nc:copy\ns:ὁ ἄρτος.\nv:true\n\n";
     var data = Parser.init(text);
@@ -444,14 +458,15 @@ test "removeExtension" {
 test "addSentence" {
     const allocator = std.testing.allocator;
 
-    var r = Resource.empty;
-    defer r.deinit(allocator);
+    var sentences: std.ArrayList([]const u8) = .empty;
+    defer sentences.deinit(allocator);
+    defer for (sentences.items) |s| allocator.free(s);
 
-    try r.addSentence(allocator, "The fish.");
+    try addSentence(allocator, &sentences, "The fish.");
 
-    try expectEqual(2, r.sentences.items.len);
-    try expectEqualStrings("The fish.", r.sentences.items[0]);
-    try expectEqualStrings("The fish", r.sentences.items[1]);
+    try expectEqual(2, sentences.items.len);
+    try expectEqualStrings("The fish.", sentences.items[0]);
+    try expectEqualStrings("The fish", sentences.items[1]);
 }
 
 test "wav_filename" {
@@ -526,29 +541,41 @@ test "wav_filename" {
     try expectEqual(null, extract_wav_name("jay~f ish~2.txt"));
 }
 
-test "readMetadata" {
+fn mockResource(io: std.Io, tmpDir: std.Io.Dir, name: []const u8, metadata: []const u8) !void {
+    var buffer: [100]u8 = undefined;
+    var filename = try std.mem.print(&buffer, "{s}.jpg", .{name});
+    try tmpDir.writeFile(io, .{ .sub_path = filename, .data = metadata });
+    filename = try std.mem.print(&buffer, "{s}.txt", .{name});
+    try tmpDir.writeFile(io, .{ .sub_path = filename, .data = metadata });
+}
+
+test "init" {
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmpDir = std.testing.tmpDir(.{});
+    defer tmpDir.cleanup();
     var bucket: StringBucket = .init(gpa);
     defer bucket.deinit();
 
     {
-        var r: Resource = .empty;
+        try mockResource(io, tmpDir.dir, "test1", "v:y\nd:1010\n");
+        var r: Resource = try .initFromFolder(gpa, gpa, io, tmpDir.dir, "test1.jpg", "test1", .jpg, &bucket);
         defer r.deinit(gpa);
-        try r.readMetadata(gpa, "v:y\nd:1010\n", &bucket);
         try expectEqual(true, r.visible);
         try expectEqual(1010, r.date);
     }
     {
-        var r: Resource = .empty;
+        try mockResource(io, tmpDir.dir, "test2", "v:n\nd:1010");
+        var r: Resource = try .initFromFolder(gpa, gpa, io, tmpDir.dir, "test2.jpg", "test2", .jpg, &bucket);
         defer r.deinit(gpa);
-        try r.readMetadata(gpa, "v:n\nd:1010", &bucket);
         try expectEqual(false, r.visible);
         try expectEqual(1010, r.date);
     }
     {
-        var r: Resource = .empty;
+        try mockResource(io, tmpDir.dir, "test3", "c:bob\ni:12ab");
+        var r: Resource = try .initFromFolder(gpa, gpa, io, tmpDir.dir, "test3.jpg", "test3", .jpg, &bucket);
         defer r.deinit(gpa);
-        try r.readMetadata(gpa, "c:bob\ni:12ab", &bucket);
         try expectEqual(true, r.visible);
         try expect(r.copyright != null);
         try expectEqualStrings("bob", r.copyright.?);
@@ -557,16 +584,16 @@ test "readMetadata" {
     }
 
     {
-        var r: Resource = .empty;
+        try mockResource(io, tmpDir.dir, "test4", "v: 0 \nd:20260102030405 ");
+        var r: Resource = try .initFromFolder(gpa, gpa, io, tmpDir.dir, "test4.jpg", "test4", .jpg, &bucket);
         defer r.deinit(gpa);
-        try r.readMetadata(gpa, "v: 0 \nd:20260102030405 ", &bucket);
         try expectEqual(false, r.visible);
         try expectEqual(20260102030405, r.date);
     }
     {
-        var r: Resource = .empty;
+        try mockResource(io, tmpDir.dir, "test5", "s: fish \rs:cat dog\nv: true \nd:1010 ");
+        var r: Resource = try .initFromFolder(gpa, gpa, io, tmpDir.dir, "test5.jpg", "test5", .jpg, &bucket);
         defer r.deinit(gpa);
-        try r.readMetadata(gpa, "s: fish \rs:cat dog\nv: true \nd:1010 ", &bucket);
         try expectEqual(true, r.visible);
         try expectEqual(1010, r.date);
         try expectEqual(2, r.sentences.items.len);

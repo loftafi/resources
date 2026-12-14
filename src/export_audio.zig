@@ -2,7 +2,7 @@ const max_audio_file_size = 1024 * 1024 * 5;
 
 var ffmpeg_binary: ?[]const u8 = null;
 
-/// Read a wav file, normalise it, then pass it through ffmpeg to
+/// Read a wav file resource, normalise it, then pass it through ffmpeg to
 /// create an ogg data file.
 pub fn generate_ogg_audio(
     gpa: Allocator,
@@ -219,7 +219,7 @@ test "audio_to_ogg" {
     defer resources.deinit();
     const dir = try std.Io.Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
+    _ = try resources.load(gpa, io, dir, "repo/", null);
 
     const resource = try resources.lookupRandom("ἄρτος", .wav);
     try expectEqual(true, resource.?.visible);

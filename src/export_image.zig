@@ -413,7 +413,7 @@ test "export_image" {
     defer resources.deinit();
     const dir = try Dir.cwd().openDir(io, @import("test_folder").test_folder, .{});
     defer dir.close(io);
-    _ = try resources.loadDirectory(gpa, io, &dir, "repo/", null);
+    _ = try resources.load(gpa, io, dir, "repo/", null);
 
     {
         const resource = try resources.lookupRandom("μάχαιρα", .image);
