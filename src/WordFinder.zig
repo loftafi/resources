@@ -1,4 +1,6 @@
-/// Trim and tokenize a sentence.
+//! Trim and tokenize a sentence provided to `Resources.search()`
+
+/// Trim and tokenize a sentence provided to `Resources.search()`
 pub const WordFinder = @This();
 
 data: []const u8 = "",

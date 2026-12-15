@@ -1,3 +1,6 @@
+//! Metadata describing a resource, along with the bundle slice information
+//! or file/folder location of the resource.
+
 /// Old resources might have a uid longer than 10 which does not
 /// fit into a u64. These are cleaned up as they are encountered.
 pub const max_uid_length = 10;

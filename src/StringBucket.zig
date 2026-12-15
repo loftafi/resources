@@ -1,4 +1,8 @@
-/// Allocate one copy of a string and retain it until `deinit` is requested.
+//! Allocate a string and retain it until `deinit` is requested. If the
+//! string has previously been allocated, the first allocation is returned.
+
+/// Allocate a string and retain it until `deinit` is requested. If the
+/// string has previously been allocated, the first allocation is returned.
 pub const StringBucket = @This();
 
 const max_fmt_buffer = 1000;

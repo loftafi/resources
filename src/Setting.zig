@@ -1,4 +1,6 @@
-/// Read each `Setting` line-by-line from a `Parser`.
+//! Describes a metatdata entry in a resource metadata file.
+
+/// Describes a metatdata entry in a resource metadata file.
 pub const Setting = @This();
 
 /// The name of a metadata field in a metadata file.

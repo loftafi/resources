@@ -1,3 +1,7 @@
+//! `Resources` holds a collection of `Resource` objects. Each `Resource`
+//! represents a file. `Resource` objects are loaded from a _directory_ or a
+//! resource _bundle_.
+
 /// `Resources` holds a collection of `Resource` objects. Each `Resource`
 /// represents a file. `Resource` objects are loaded from a _directory_ or a
 /// resource _bundle_. A `Resource` record describes not just a file, but
@@ -78,7 +82,7 @@ vtable: struct {
 },
 
 /// Create an empty file bundle including an internal arena allocator.
-/// Follow up with either `loadDirectory()` or `loadBundle()`.
+/// Follow up with `load()`.
 pub fn init(gpa: Allocator, io: std.Io) Allocator.Error!Resources {
     return .{
         .arena = .init(gpa),

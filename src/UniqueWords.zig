@@ -1,7 +1,6 @@
-//! UniqueWords builds a map of unique words, by looking for appearances of
-//! words in strings.
+//! Build a map of unique words segmented by the `WordFinder`.
 
-/// Build a map of unique words that appear in a sequence of strings.
+/// Build a map of unique words segmented by the `WordFinder`.
 pub const UniqueWords = @This();
 
 words: std.StringHashMap(void) = undefined,
@@ -18,7 +17,14 @@ pub fn deinit(self: *UniqueWords) void {
 
 /// Check an individual sentence for the appearance of unique
 /// words in this sentence.
-pub fn add(self: *UniqueWords, sentence: []const u8) error{ OutOfMemory, Utf8EncodesSurrogateHalf, Utf8CodepointTooLarge, Utf8OverlongEncoding, Utf8ExpectedContinuation, Utf8InvalidStartByte }!void {
+pub fn add(self: *UniqueWords, sentence: []const u8) error{
+    OutOfMemory,
+    Utf8EncodesSurrogateHalf,
+    Utf8CodepointTooLarge,
+    Utf8OverlongEncoding,
+    Utf8ExpectedContinuation,
+    Utf8InvalidStartByte,
+}!void {
     var words = WordFinder.init(sentence);
     while (try words.next()) |word| {
         try self.words.put(word, {});
@@ -27,7 +33,14 @@ pub fn add(self: *UniqueWords, sentence: []const u8) error{ OutOfMemory, Utf8Enc
 
 /// Check a set of sentence for the appearance of unique
 /// words in these sentence.
-pub fn addArray(self: *UniqueWords, sentences: *[][]const u8) error{ OutOfMemory, Utf8EncodesSurrogateHalf, Utf8CodepointTooLarge, Utf8OverlongEncoding, Utf8ExpectedContinuation, Utf8InvalidStartByte }!void {
+pub fn addArray(self: *UniqueWords, sentences: *[][]const u8) error{
+    OutOfMemory,
+    Utf8EncodesSurrogateHalf,
+    Utf8CodepointTooLarge,
+    Utf8OverlongEncoding,
+    Utf8ExpectedContinuation,
+    Utf8InvalidStartByte,
+}!void {
     for (sentences.*) |sentence| {
         var words = WordFinder.init(sentence);
         while (try words.next()) |word| {
