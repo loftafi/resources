@@ -184,7 +184,9 @@ pub fn resdump(io: std.Io, bucket: *Resources) std.Io.Writer.Error!void {
     while (i.next()) |resource| {
         if (!file_type_filter.matches(resource.*.resource)) continue;
 
-        size += resource.*.size;
+        if (resource.*.location == .bundle) {
+            size += resource.*.location.bundle.size;
+        }
         const name = if (resource.*.sentences.items.len > 0)
             resource.*.sentences.items[0]
         else
@@ -192,7 +194,7 @@ pub fn resdump(io: std.Io, bucket: *Resources) std.Io.Writer.Error!void {
         try stdout.print("{f: >13} {d: >12} {d:8} {t:5}  {s}\n", .{
             base62.writer(u64, resource.*.uid),
             resource.*.date,
-            resource.*.size,
+            if(resource.*.location == .bundle) resource.*.location.bundle.size else 0,
             resource.*.resource,
             name,
         });
@@ -227,7 +229,9 @@ pub fn show_search_results(
             else
                 try stdout.print("                  ", .{});
             first = false;
-            size += result.size;
+            if (result.location == .bundle) {
+                size += result.location.bundle.size;
+            }
             try stdout.print("{s}\n", .{sentence});
         }
     }
@@ -242,18 +246,19 @@ pub fn show_search_results(
 }
 
 pub fn load_resource_set(gpa: Allocator, io: std.Io, bucket: *Resources, config: *const Config) Resources.Error!void {
+    const dir = std.Io.Dir.cwd();
     if (source_bundle != null) {
-        _ = bucket.loadBundle(io, source_bundle.?) catch |e| {
+        _ = bucket.load(gpa, io, dir, source_bundle.?, null) catch |e| {
             err("Read resources from bundle {s} failed. {any}", .{ source_bundle.?, e });
             return Resources.Error.FailedReadingRepo;
         };
     } else if (source_dir != null) {
-        _ = bucket.loadDirectory(gpa, io, source_dir.?, null) catch |e| {
+        _ = bucket.load(gpa, io, dir, source_dir.?, null) catch |e| {
             err("Read resources from {s} failed. {any}", .{ source_dir.?, e });
             return Resources.Error.FailedReadingRepo;
         };
     } else {
-        _ = bucket.loadDirectory(gpa, io, config.repo, null) catch |e| {
+        _ = bucket.load(gpa, io, dir, config.repo, null) catch |e| {
             err("Read resources from {s} failed. {any}", .{ config.repo, e });
             return Resources.Error.FailedReadingRepo;
         };
