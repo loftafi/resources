@@ -1,6 +1,6 @@
 .{
     .name = .resources,
-    .version = "5.1.0",
+    .version = "5.1.1",
     .fingerprint = 0xef66ebae23b04127,
     .minimum_zig_version = "0.17.1",
 
@@ -18,8 +18,8 @@
             .hash = "zeit-0.10.0-5I6bkxS-AgCYLeTbtGwmBxzrIC5w1x3dP75Ob3FlH-SC",
         },
         .zg = .{
-            .url = "git+https://codeberg.org/LmanTW/zg.git#b80d105b3861eba91bc18e5fb672959d5202fa26",
-            .hash = "zg-0.18.0-oGqU3NDboAJWkKoOlb6Vef0Xetezhcz8MftyLSNWfYls",
+            .url = "git+https://codeberg.org/atman/zg?ref=v0.18.17#2c4d8ff0377ba5a45c95110dd4eed41582481e67",
+            .hash = "zg-0.18.17-oGqU3HLdoAIABVFji2TEptNH-Is3rb3y2hXx54E3JP9k",
         },
         .zstbi = .{
             .url = "git+https://codeberg.org/loftafi/zstbi#f58ac7568609761af3f7301b619f2ff53d919dc2",
